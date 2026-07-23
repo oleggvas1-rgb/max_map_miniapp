@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>Мой Попутчик</title>
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif; height: 100vh; display: flex; flex-direction: column; }
+        #map { flex: 1; width: 100%; }
+        #panel {
+            background: white; padding: 15px; border-top: 2px solid #4CAF50;
+            display: flex; flex-direction: column; gap: 10px; max-height: 40vh; overflow-y: auto;
+        }
+        .btn {
+            padding: 14px; border: none; border-radius: 10px; font-size: 16px; font-weight: bold; cursor: pointer; width: 100%;
+        }
+        .btn-primary { background: #4CAF50; color: white; }
+        .btn-secondary { background: #2196F3; color: white; }
+        .btn-danger { background: #f44336; color: white; }
+        .btn-outline { background: white; border: 2px solid #4CAF50; color: #4CAF50; }
+        .info-row { display: flex; justify-content: space-between; padding: 8px 0; border-bottom: 1px solid #eee; }
+        .info-label { color: #666; }
+        .info-value { font-weight: bold; }
+        .hidden { display: none !important; }
+        .tabs { display: flex; gap: 5px; margin-bottom: 10px; }
+        .tab { flex: 1; padding: 10px; text-align: center; border-radius: 8px; background: #f0f0f0; cursor: pointer; font-weight: bold; }
+        .tab.active { background: #4CAF50; color: white; }
+        #loading { text-align: center; padding: 20px; color: #666; }
+    </style>
+</head>
+<body>
+    <div id="map"></div>
+    <div id="panel">
+        <div class="tabs" id="tabs">
+            <div class="tab active" onclick="switchTab('client')">🚖 Клиент</div>
+            <div class="tab" onclick="switchTab('driver')">🚗 Водитель</div>
+        </div>
+
+        <!-- Панель Клиента -->
+        <div id="clientPanel">
+            <button class="btn btn-primary" onclick="findMe()">📍 Моё местоположение</button>
+            <div class="info-row"><span class="info-label">Откуда:</span><span class="info-value" id="fromAddr">—</span></div>
+            <div class="info-row"><span class="info-label">Куда:</span><span class="info-value" id="toAddr">—</span></div>
+            <div class="info-row"><span class="info-label">Расстояние:</span><span class="info-value" id="dist">—</span></div>
+            <div class="info-row"><span class="info-label">Цена:</span><span class="info-value" id="priceClient">—</span></div>
+            <button class="btn btn-primary" onclick="sendOrder()">🚖 Заказать</button>
+            <button class="btn btn-outline" onclick="clearMap()">🗑️ Очистить</button>
+        </div>
+
+        <!-- Панель Водителя -->
+        <div id="driverPanel" class="hidden">
+            <button class="btn btn-secondary" onclick="findMe()">📍 Моё местоположение</button>
+            <button class="btn btn-primary" onclick="goOnline()">🟢 Выйти на линию</button>
+            <button class="btn btn-danger" onclick="goOffline()">🔴 Уйти с линии</button>
+            <div class="info-row"><span class="info-label">Статус:</span><span class="info-value" id="driverStatus">🔴 Не на линии</span></div>
+            <div class="info-row"><span class="info-label">Активных заказов:</span><span class="info-value" id="activeOrders">0</span></div>
+        </div>
+    </div>
+
+    <script>
+        // ==================== КАРТА ====================
+        var map = L.map('map', { zoomControl: false }).setView([55.75, 37.62], 11);
+        L.control.zoom({ position: 'topright' }).addTo(map);
+        L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+            attribution: '© OpenStreetMap', maxZoom: 19
+        }).addTo(map);
+
+        var markerA = null, markerB = null, routeLine = null;
+        var currentLat = null, currentLng = null;
+        var clickMode = 'from'; // 'from' или 'to'
+        var currentTab = 'client';
+
+        // ==================== ПЕРЕКЛЮЧЕНИЕ ВКЛАДОК ====================
+        function switchTab(tab) {
+            currentTab = tab;
+            document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+            document.querySelector(`.tab:${tab === 'client' ? 'first-child' : 'last-child'}`).classList.add('active');
+            document.getElementById('clientPanel').classList.toggle('hidden', tab !== 'client');
+            document.getElementById('driverPanel').classList.toggle('hidden', tab !== 'driver');
+        }
+
+        // Клик по карте — ставим точку A или B
+        map.on('click', function(e) {
+            if (currentTab !== 'client') return;
+            var lat = e.latlng.lat.toFixed(6);
+            var lng = e.latlng.lng.toFixed(6);
+
+            if (clickMode === 'from') {
+                if (markerA) map.removeLayer(markerA);
+                markerA = L.marker([lat, lng], { draggable: true }).addTo(map).bindPopup('📍 Подача').openPopup();
+                document.getElementById('fromAddr').innerText = `${lat}, ${lng}`;
+                clickMode = 'to';
+            } else {
+                if (markerB) map.removeLayer(markerB);
+                markerB = L.marker([lat, lng], { draggable: true }).addTo(map).bindPopup('🏁 Назначение').openPopup();
+                document.getElementById('toAddr').innerText = `${lat}, ${lng}`;
+                clickMode = 'from';
+                buildRoute();
+            }
+        });
+
+        // ==================== ГЕОЛОКАЦИЯ ====================
+        function findMe() {
+            if (navigator.geolocation) {
+                navigator.geolocation.getCurrentPosition(function(pos) {
+                    currentLat = pos.coords.latitude;
+                    currentLng = pos.coords.longitude;
+                    map.setView([currentLat, currentLng], 15);
+                    if (markerA) map.removeLayer(markerA);
+                    markerA = L.marker([currentLat, currentLng], { draggable: true }).addTo(map).bindPopup('📍 Вы здесь').openPopup();
+                    document.getElementById('fromAddr').innerText = `${currentLat.toFixed(6)}, ${currentLng.toFixed(6)}`;
+                    clickMode = 'to';
+                }, function(err) {
+                    alert('❌ Не удалось определить геопозицию. Разрешите доступ.');
+                });
+            } else {
+                alert('❌ Геолокация не поддерживается.');
+            }
+        }
+
+        // ==================== ПОСТРОЕНИЕ МАРШРУТА ====================
+        function buildRoute() {
+            if (!markerA || !markerB) return;
+            if (routeLine) map.removeLayer(routeLine);
+
+            var lat1 = markerA.getLatLng().lat, lng1 = markerA.getLatLng().lng;
+            var lat2 = markerB.getLatLng().lat, lng2 = markerB.getLatLng().lng;
+
+            var url = `https://router.project-osrm.org/route/v1/driving/${lng1},${lat1};${lng2},${lat2}?overview=full&geometries=geojson`;
+
+            fetch(url).then(r => r.json()).then(data => {
+                if (data.routes && data.routes.length > 0) {
+                    var route = data.routes[0];
+                    var distKm = (route.distance / 1000).toFixed(1);
+                    var coords = route.geometry.coordinates.map(c => [c[1], c[0]]);
+                    routeLine = L.polyline(coords, { color: '#4CAF50', weight: 5 }).addTo(map);
+                    map.fitBounds(routeLine.getBounds(), { padding: [50, 50] });
+                    document.getElementById('dist').innerText = distKm + ' км';
+                    document.getElementById('priceClient').innerText = Math.round(distKm * 20 + 200) + ' ₽';
+                }
+            }).catch(function() {
+                // Запасной вариант — прямая линия
+                var distKm = getDistance(lat1, lng1, lat2, lng2).toFixed(1);
+                routeLine = L.polyline([[lat1, lng1], [lat2, lng2]], { color: '#4CAF50', weight: 5, dashArray: '10' }).addTo(map);
+                document.getElementById('dist').innerText = distKm + ' км';
+                document.getElementById('priceClient').innerText = Math.round(distKm * 20 + 200) + ' ₽';
+            });
+        }
+
+        function getDistance(lat1, lng1, lat2, lng2) {
+            var R = 6371;
+            var dLat = (lat2 - lat1) * Math.PI / 180;
+            var dLng = (lng2 - lng1) * Math.PI / 180;
+            var a = Math.sin(dLat/2)**2 + Math.cos(lat1*Math.PI/180)*Math.cos(lat2*Math.PI/180)*Math.sin(dLng/2)**2;
+            return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
+        }
+
+        function clearMap() {
+            if (markerA) map.removeLayer(markerA);
+            if (markerB) map.removeLayer(markerB);
+            if (routeLine) map.removeLayer(routeLine);
+            markerA = null; markerB = null; routeLine = null;
+            clickMode = 'from';
+            document.getElementById('fromAddr').innerText = '—';
+            document.getElementById('toAddr').innerText = '—';
+            document.getElementById('dist').innerText = '—';
+            document.getElementById('priceClient').innerText = '—';
+        }
+
+        // ==================== ОТПРАВКА БОТУ ====================
+        function sendOrder() {
+            if (!markerA || !markerB) { alert('❌ Укажите точки подачи и назначения!'); return; }
+            var data = JSON.stringify({
+                action: 'order',
+                from_lat: markerA.getLatLng().lat,
+                from_lng: markerA.getLatLng().lng,
+                to_lat: markerB.getLatLng().lat,
+                to_lng: markerB.getLatLng().lng,
+                distance: document.getElementById('dist').innerText,
+                price: document.getElementById('priceClient').innerText
+            });
+            if (window.Telegram && window.Telegram.WebApp) {
+                window.Telegram.WebApp.sendData(data);
+            } else {
+                alert('📤 Данные: ' + data);
+            }
+        }
+
+        function goOnline() {
+            if (!currentLat || !currentLng) { alert('❌ Сначала определите местоположение!'); return; }
+            document.getElementById('driverStatus').innerText = '🟢 На линии';
+            var data = JSON.stringify({ action: 'go_online', lat: currentLat, lng: currentLng });
+            if (window.Telegram && window.Telegram.WebApp) {
+                window.Telegram.WebApp.sendData(data);
+            }
+        }
+
+        function goOffline() {
+            document.getElementById('driverStatus').innerText = '🔴 Не на линии';
+            var data = JSON.stringify({ action: 'go_offline' });
+            if (window.Telegram && window.Telegram.WebApp) {
+                window.Telegram.WebApp.sendData(data);
+            }
+        }
+
+        // Автоопределение при старте
+        window.onload = function() { findMe(); };
+    </script>
+</body>
+</html>
